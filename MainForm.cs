@@ -24,6 +24,9 @@ public sealed class MainForm : Form
 
     readonly System.Windows.Forms.Timer deviceDebounce = new() { Interval = 1200 };
     readonly System.Windows.Forms.Timer saveDebounce = new() { Interval = 800 };
+    readonly System.Windows.Forms.Timer retryTimer = new() { Interval = 4000 };
+    readonly ToolTip tips = new();
+    Font boldFont;
 
     readonly ComboBox sourceBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(0, 0, 0, 0) };
     readonly FlowLayoutPanel rows = new() { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Margin = new Padding(0) };
@@ -61,6 +64,8 @@ public sealed class MainForm : Form
         UpdateRunningUi();
     }
 
+    Font BoldFont => boldFont ??= new Font(Font, FontStyle.Bold);
+
     void BuildLayout()
     {
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20, 14, 20, 14), ColumnCount = 1, RowCount = 5 };
@@ -86,7 +91,7 @@ public sealed class MainForm : Form
         startButton.FlatAppearance.BorderSize = 0;
         startButton.Font = new Font("Segoe UI Semibold", 10f);
         resetAllButton.FlatAppearance.BorderColor = Color.FromArgb(210, 214, 220);
-        new ToolTip().SetToolTip(resetAllButton, $"Set every other output back to {DefaultDelayMs} ms delay and {ResetVolumePercent}% volume, unmuted.");
+        tips.SetToolTip(resetAllButton, $"Set every other output back to {DefaultDelayMs} ms delay and {ResetVolumePercent}% volume, unmuted.");
         bottom.Controls.AddRange(new Control[] { startButton, resetAllButton, status });
         layout.Controls.Add(bottom);
 
@@ -129,9 +134,20 @@ public sealed class MainForm : Form
         deviceDebounce.Tick += (_, _) =>
         {
             deviceDebounce.Stop();
+            string before = RouteSignature();
             LoadDevices();
-            if (wantRunning) RestartRouting();
+            // Events also fire for microphones, webcams and other unrelated devices:
+            // only interrupt the sound when the source or the set of outputs really changed.
+            if (wantRunning && (!router.Running || RouteSignature() != before)) RestartRouting();
         };
+
+        // If the source stream dies without any device event (sample rate changed in Sound settings,
+        // an app took exclusive mode), keep trying until it plays again.
+        retryTimer.Tick += (_, _) =>
+        {
+            if (wantRunning && !router.Running) { StartRouting(); UpdateRunningUi(); }
+        };
+        retryTimer.Start();
 
         // Device plugged/unplugged, Bluetooth connected, default changed: refresh and re-route.
         watcher.Changed += () =>
@@ -175,8 +191,45 @@ public sealed class MainForm : Form
 
     // ---------- devices ----------
 
-    static bool Usable(MMDevice d) =>
-        !d.FriendlyName.Contains("Hands-Free", StringComparison.OrdinalIgnoreCase); // phone-call mode: low quality, breaks music playback
+    // Endpoint properties that name the driver/device the endpoint belongs to.
+    static readonly PropertyKey[] DriverKeys =
+    {
+        new(new Guid("b3f8fa53-0004-438e-9003-51a46e139bfc"), 2),   // device instance path
+        new(new Guid("233164c8-1b2c-4c7d-bc68-b671687a2567"), 1),   // device interface path
+        new(new Guid("a8b865dd-2e3d-4094-ad97-e593a70c75d6"), 6),   // driver name
+    };
+
+    /// <summary>
+    /// False for Bluetooth Hands-Free (call mode) endpoints: opening one switches the headset out of
+    /// music mode and the quality drops. Detected by the Bluetooth Hands-Free profile, so it works
+    /// in every Windows language; the English name is a fallback.
+    /// </summary>
+    static bool Usable(MMDevice d)
+    {
+        try
+        {
+            var props = d.Properties;
+            foreach (var key in DriverKeys)
+            {
+                if (!props.Contains(key)) continue;
+                var v = props[key].Value?.ToString() ?? "";
+                if (v.Contains("bthhfenum", StringComparison.OrdinalIgnoreCase) ||
+                    v.Contains("bthhfaud", StringComparison.OrdinalIgnoreCase) ||
+                    v.Contains("0000111e-0000-1000-8000-00805f9b34fb", StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+        }
+        catch { }
+        return !d.FriendlyName.Contains("Hands-Free", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>What is being mirrored where: if this is unchanged, there is no need to restart.</summary>
+    string RouteSignature()
+    {
+        var source = ResolvedSource();
+        var targets = devices.Where(d => d.ID != source?.ID && settings.For(d.ID, d.FriendlyName).Enabled).Select(d => d.ID).OrderBy(x => x);
+        return source?.ID + "|" + string.Join(",", targets);
+    }
 
     MMDevice DefaultDevice()
     {
@@ -227,7 +280,7 @@ public sealed class MainForm : Form
         rows.Controls.Add(MakeSourceCard(source));
         rows.Controls.Add(new Label
         {
-            AutoSize = true, Margin = new Padding(0, 10, 0, 2), Font = new Font(Font, FontStyle.Bold),
+            AutoSize = true, Margin = new Padding(0, 10, 0, 2), Font = BoldFont,
             Text = "Also play on",
         });
         rows.Controls.Add(new Label
@@ -287,7 +340,7 @@ public sealed class MainForm : Form
     {
         // columns: label | slider | value | mute | spare (lines up with the reset column below)
         var card = NewCard(110, -100, 62, 80, 56);
-        var title = new Label { Text = "Main output", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(0) };
+        var title = new Label { Text = "Main output", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Font = BoldFont, Margin = new Padding(0) };
         card.Controls.Add(title, 0, 0);
         card.Controls.Add(sourceBox, 1, 0);
         card.SetColumnSpan(sourceBox, 4);
@@ -309,17 +362,16 @@ public sealed class MainForm : Form
         // columns: label | delay | value | label | volume | value | mute | reset
         var card = NewCard(56, -55, 66, 66, -45, 62, 80, 56);
 
-        var check = new CheckBox { Text = "  " + s.Name, Checked = s.Enabled, AutoEllipsis = true, Dock = DockStyle.Fill, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(0) };
-        var delay = new TrackBar { Minimum = 0, Maximum = 600, SmallChange = 5, LargeChange = 25, TickStyle = TickStyle.None, Value = Math.Clamp(s.DelayMs, 0, 600), Dock = DockStyle.Fill };
+        var check = new CheckBox { Text = "  " + s.Name, Checked = s.Enabled, AutoEllipsis = true, Dock = DockStyle.Fill, Font = BoldFont, Margin = new Padding(0) };
+        var delay = new TrackBar { Minimum = OutputSink.MinDelayMs, Maximum = 600, SmallChange = 5, LargeChange = 25, TickStyle = TickStyle.None, Value = Math.Clamp(s.DelayMs, OutputSink.MinDelayMs, 600), Dock = DockStyle.Fill };
         var delayValue = new Label { Text = $"{delay.Value} ms", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0) };
         var (vol, volValue, mute) = BindDeviceVolume(d);
 
         var reset = new LinkLabel { Text = "Reset", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight, LinkColor = Accent, ActiveLinkColor = Accent, LinkBehavior = LinkBehavior.HoverUnderline, Margin = new Padding(0) };
         reset.LinkClicked += (_, _) => { delay.Value = DefaultDelayMs; ResetDeviceVolume(d); };
 
-        var tip = new ToolTip();
-        tip.SetToolTip(reset, $"Back to {DefaultDelayMs} ms delay and {ResetVolumePercent}% volume, unmuted.");
-        tip.SetToolTip(delay, "How much later this output plays. Raise it if this output sounds ahead of the main one.");
+        tips.SetToolTip(reset, $"Back to {DefaultDelayMs} ms delay and {ResetVolumePercent}% volume, unmuted.");
+        tips.SetToolTip(delay, "How much later this output plays. Raise it if this output sounds ahead of the main one.");
 
         check.CheckedChanged += (_, _) => { s.Enabled = check.Checked; QueueSave(); if (wantRunning) RestartRouting(); };
         delay.ValueChanged += (_, _) => { s.DelayMs = delay.Value; delayValue.Text = $"{delay.Value} ms"; QueueSave(); };
@@ -393,7 +445,7 @@ public sealed class MainForm : Form
         ep.OnVolumeNotification += onChange;
         volumeUnsubscribers.Add(() => ep.OnVolumeNotification -= onChange);
 
-        new ToolTip().SetToolTip(bar, "This device's Windows volume.");
+        tips.SetToolTip(bar, "This device's Windows volume.");
         return (bar, value, mute);
     }
 
@@ -449,7 +501,11 @@ public sealed class MainForm : Form
         try
         {
             router.Start(source, targets);
-            SetStatus($"Playing on {source.FriendlyName} + {targets.Count} more.");
+            var failed = router.FailedOutputs;
+            if (failed.Count == 0)
+                SetStatus($"Playing on {source.FriendlyName} + {targets.Count} more.");
+            else
+                SetStatus($"Playing on {source.FriendlyName} + {targets.Count - failed.Count} more. Couldn't open: {string.Join("; ", failed)}", true);
         }
         catch (Exception ex)
         {
@@ -510,6 +566,7 @@ public sealed class MainForm : Form
             return;
         }
         settings.Save();
+        retryTimer.Stop();
         try { enumerator.UnregisterEndpointNotificationCallback(watcher); } catch { }
         router.Dispose();
         tray.Visible = false;

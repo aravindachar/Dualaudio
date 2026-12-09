@@ -21,8 +21,13 @@ static class Program
         {
             while (showSignal.WaitOne())
             {
-                try { if (!form.IsDisposed) form.BeginInvoke(form.ShowFromTray); }
-                catch { return; }
+                // A second launch can arrive before the window exists: wait for it instead of giving up.
+                for (int tries = 0; tries < 100 && !form.IsDisposed && !form.IsHandleCreated; tries++)
+                    Thread.Sleep(100);
+                if (form.IsDisposed) return;
+                try { form.BeginInvoke(form.ShowFromTray); }
+                catch (ObjectDisposedException) { return; }
+                catch (InvalidOperationException) { /* window not ready or closing: keep listening */ }
             }
         }) { IsBackground = true }.Start();
 
