@@ -48,20 +48,86 @@ dotnet publish -c Release -o publish
 
 You'll get a single `DualAudio.exe` in the `publish` folder. Put it wherever you like. It needs the .NET 10 Desktop Runtime to run.
 
+## Tech stack
+
+| Layer | What's used | Why |
+|---|---|---|
+| Language | C# 14 | Good fit for a small native Windows tool, and easy access to Windows APIs |
+| Runtime | .NET 10 (`net10.0-windows`, win-x64) | Current LTS. Ships as one framework-dependent `.exe` of about 600 KB |
+| UI | Windows Forms | Light, starts instantly, has a tray icon (`NotifyIcon`) built in. The UI is built in code, no designer files |
+| Audio | [NAudio](https://github.com/naudio/NAudio) 2.2 (`NAudio.Wasapi`, `NAudio.Core`) | Managed wrapper over WASAPI and Core Audio |
+| OS audio API | WASAPI (Windows Audio Session API) + MMDevice API | Low-latency shared-mode audio, loopback capture, device events, endpoint volume |
+| Settings | `System.Text.Json` | Plain JSON file in `%APPDATA%\DualAudio` |
+| Startup | `HKCU\...\CurrentVersion\Run` registry key | Per-user "start with Windows" without admin rights |
+
 ## How it works
 
-It uses WASAPI loopback capture to record whatever is playing on the main output. Each extra output gets its own delay buffer and plays the audio back through WASAPI. If the devices use different sample rates (Bluetooth is often 44.1 kHz, wired 48 kHz), it resamples. Audio is handled with [NAudio](https://github.com/naudio/NAudio).
+```
+ Apps ──▶ Main output (e.g. Bluetooth)
+              │
+              │  WASAPI loopback capture (10 ms packets, 32-bit float)
+              ▼
+         AudioRouter ──┬──▶ delay buffer ─▶ channel match ─▶ resample ─▶ WasapiOut ─▶ wired earphones
+                       └──▶ delay buffer ─▶ channel match ─▶ resample ─▶ WasapiOut ─▶ another output
+```
 
-The code is small:
+**Capture.** `WasapiLoopbackCapture` records the main output's final mix, the same audio the device is playing.
+Loopback stops delivering packets when nothing is playing, which would drain the delay buffers and lose sync.
+To avoid that, the app plays a silent stream on the main output so packets keep arriving.
+
+**Per-output pipeline.** Each extra output is an `OutputSink`:
+
+1. `BufferedWaveProvider`: a ring buffer that *is* the delay. Holding N ms of audio in it means the output plays N ms late.
+2. `ChannelMatcher`: maps channel counts (e.g. 8-channel HDMI to stereo, stereo to mono).
+3. `WdlResamplingSampleProvider`: converts sample rates when the devices differ (Bluetooth A2DP is often 44.1 kHz, the onboard jack 48 kHz).
+4. `WasapiOut` in shared, event-driven mode with a 40 ms latency target.
+
+**Delay and drift control.** Every capture packet, the sink measures how much audio is buffered and keeps an
+exponential moving average of it. If the average is more than 15 ms off the target delay, it trims audio from the
+buffer or pads silence. This one loop handles both slider changes and clock drift: two sound devices never run at
+exactly the same rate, so without it they slowly drift apart. The averaging stops normal packet jitter from
+triggering corrections. A 30 ms floor on the delay prevents buffer underruns (crackling).
+
+**Threading.** Capture runs on NAudio's capture thread and feeds the sinks directly. Each `WasapiOut` pulls on its
+own render thread. `BufferedWaveProvider` is internally locked. Delay and volume values the UI changes live are
+`volatile` fields, so no locks are needed on the audio path.
+
+**Device changes.** The app registers an `IMMNotificationClient` to hear about devices being added, removed,
+changing state, or the default output changing. Events are debounced (1.2 s, because Bluetooth reconnects fire
+several in a row), then the device list reloads and routing restarts if it was on.
+
+**Volume.** Sliders are bound to each device's `AudioEndpointVolume`, the same control as the Windows volume
+flyout. Changes made elsewhere arrive through `OnVolumeNotification`, so the UI stays in sync both ways.
+
+**Single instance.** A named `Mutex` makes sure only one copy runs. A second launch signals a named
+`EventWaitHandle` and exits; the running copy brings its window back from the tray.
+
+**Hands-Free devices.** Opening a Bluetooth Hands-Free (HFP) endpoint switches the headset from A2DP into call mode,
+which drops the sound to phone-call quality, so those devices are filtered out.
+
+### Project layout
 
 | File | What's in it |
 |---|---|
-| `AudioRouter.cs` | Capture, delay buffers, drift correction |
-| `MainForm.cs` | The window, tray icon, device and volume handling |
-| `Settings.cs` | Saving settings to `%APPDATA%\DualAudio\settings.json` |
-| `Program.cs` | Startup and single-instance check |
+| `AudioRouter.cs` | Loopback capture, `OutputSink` delay buffers, drift control, channel mapping |
+| `MainForm.cs` | UI, tray icon, device watcher, volume binding, startup registry entry |
+| `Settings.cs` | Settings model and JSON load/save |
+| `Program.cs` | Entry point, single-instance mutex, `--tray` start |
+
+### Building
+
+```
+dotnet build -c Release                     # debug/dev build
+dotnet publish -c Release -o publish        # single-file DualAudio.exe
+```
+
+Settings for single-file publishing (`win-x64`, framework-dependent) are in `DualAudio.csproj`.
 
 ## Known issues
 
 - The right delay depends on your headset, so there's no auto-sync yet. You tune it by ear.
 - Bluetooth "Hands-Free" devices are hidden on purpose. Using them switches the headset into call mode and the music quality drops a lot.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
