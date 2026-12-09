@@ -1,38 +1,67 @@
 # DualAudio
 
-Play the same sound on Bluetooth and wired earphones at the same time on Windows, like a macOS "Multi-Output Device".
+A small Windows app that plays the same sound on your Bluetooth earphones and your wired earphones at the same time.
 
-## Features
-- Mirror one output (for example Bluetooth earphones) to one or more other outputs (wired earphones, speakers, monitor).
-- Per-output **delay** to line up a wired output with the slower Bluetooth one, with automatic drift correction.
-- Per-device **volume** and **mute**, including the main output. These are the devices' real Windows volumes, kept in sync both ways.
-- **Reset** per output, and **Reset all** (200 ms delay, 50% volume).
-- Picks up again by itself when devices are plugged in, unplugged or reconnected, or the Windows default changes.
-- Runs in the system tray. Optionally starts with Windows and starts mirroring on launch.
-- Single instance: opening it again brings back the running window.
+On a Mac you can do this with a "Multi-Output Device" in Audio MIDI Setup. Windows doesn't have anything like that built in. You pick one output and that's it. So I made this.
 
-## How it works
-It records what's playing on the main output (WASAPI loopback) and plays a copy on each ticked output
-through its own delay buffer. Bluetooth runs about 150–250 ms behind a wired jack, so the copy is held back to match.
+![DualAudio](docs/screenshot.png)
 
-## Use
-1. Connect both earphones. In Windows Sound settings, make the **Bluetooth** earphones the default output.
-2. Open DualAudio. Main output = Bluetooth (or "Windows default").
-3. Tick the wired output. Start with a 200 ms delay and press **Start**.
-4. Play something with a clear beat and move the delay slider until both sound in sync.
+## What it does
 
-Settings are saved to `%APPDATA%\DualAudio\settings.json`.
+You choose a **main output** (usually your Bluetooth earphones) and tick any other outputs you want the sound copied to: wired earphones, laptop speakers, a monitor, whatever's connected.
 
-## Build
-Requires the .NET 10 SDK on Windows.
+For each extra output you get:
+
+- **Delay:** Bluetooth is always a bit behind wired audio (around 150–250 ms depending on the headset). If you don't fix that, you hear an echo between the two. Slide the delay until they line up.
+- **Volume and Mute:** these control the device's actual Windows volume, so if you change the volume from the taskbar or keyboard, the slider moves too.
+- **Reset:** puts the delay back to 200 ms and the volume back to 50%.
+
+Some other things it handles:
+
+- If you unplug the wired earphones or your Bluetooth disconnects, it doesn't just die. It waits and picks up again when the device comes back.
+- It keeps the outputs in sync over long sessions. Two sound devices never run at exactly the same speed, so it nudges them back together every so often.
+- Closing the window keeps it running in the tray next to the clock. Right-click the tray icon and choose Exit to actually quit.
+- It can start with Windows and start playing straight away, so once it's set up you don't need to touch it.
+
+## How to use it
+
+1. Connect both pairs of earphones.
+2. In Windows sound settings, set the **Bluetooth** earphones as the default output.
+3. Open DualAudio. Leave the main output as "Windows default" or pick the Bluetooth one.
+4. Tick your wired earphones (usually "Headphones (Realtek Audio)" or similar).
+5. Press **Start** and play something.
+6. Wear one earbud from each pair and move the delay slider until the echo goes away. 200 ms is a good starting point.
+
+The delay you set is saved, so you only have to tune it once per headset.
+
+**Why Bluetooth has to be the main output:** the app can only make an output play *later*, not earlier. Bluetooth is the slow one, so everything else has to wait for it.
+
+## Installing
+
+Grab the code and build it (you need the [.NET 10 SDK](https://dotnet.microsoft.com/download)):
 
 ```
+git clone https://github.com/aravindachar/Dualaudio.git
+cd Dualaudio
 dotnet publish -c Release -o publish
 ```
 
-This produces a single `DualAudio.exe` (needs the .NET 10 Desktop Runtime).
+You'll get a single `DualAudio.exe` in the `publish` folder. Put it wherever you like. It needs the .NET 10 Desktop Runtime to run.
 
-## Limits
-- The main output can't be delayed, so the slowest device (Bluetooth) should be the main output.
-- The Bluetooth delay varies by headset and codec, so it is tuned by ear.
-- Bluetooth "Hands-Free" (phone call) devices are hidden, because they lower the audio quality.
+## How it works
+
+It uses WASAPI loopback capture to record whatever is playing on the main output. Each extra output gets its own delay buffer and plays the audio back through WASAPI. If the devices use different sample rates (Bluetooth is often 44.1 kHz, wired 48 kHz), it resamples. Audio is handled with [NAudio](https://github.com/naudio/NAudio).
+
+The code is small:
+
+| File | What's in it |
+|---|---|
+| `AudioRouter.cs` | Capture, delay buffers, drift correction |
+| `MainForm.cs` | The window, tray icon, device and volume handling |
+| `Settings.cs` | Saving settings to `%APPDATA%\DualAudio\settings.json` |
+| `Program.cs` | Startup and single-instance check |
+
+## Known issues
+
+- The right delay depends on your headset, so there's no auto-sync yet. You tune it by ear.
+- Bluetooth "Hands-Free" devices are hidden on purpose. Using them switches the headset into call mode and the music quality drops a lot.
